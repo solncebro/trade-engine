@@ -382,7 +382,7 @@ merge-written document cannot resurrect a removed key.
 | `createSupabaseServiceClient(args)` / `uploadFileToStorage(args)` | Supabase client + Storage upload with retry, result instead of throw |
 | `replaceSheetValues(args)` | Rewrite a whole Google Sheets tab with a ready table |
 | `formatTimestamp(ts)` | Format timestamp to `HH:mm:ss.SSS` |
-| `createLogger(args?)` | Create pino logger with optional BetterStack transport |
+| `createLogger(args?)` | Create pino logger with optional BetterStack transport; every logger (and the shared `logger`) masks secret fields (`listenKey`, `signature`, `apiKey`, `secret`, `token`, `authorization`, `password`, …) and `name=value` pairs in strings as `<masked>` |
 | `sliceBookVolumeWithinBand(args)` | Liquidity of either book side (`side: 'ask' \| 'bid'`) within a price band from a reference price (pure) |
 | `sliceAskVolumeWithinBand(args)` | Ask liquidity that fits within a price band above a reference price (pure); thin wrapper over `sliceBookVolumeWithinBand` |
 | `resolveOrderBookStreamDepth(exchangeName)` | Stream depth the order-book tracker subscribes at (Binance 20, Bybit 50) |
@@ -443,7 +443,7 @@ Every removal or rename ships with a "what to do" row in `CHANGELOG.md` → `###
 ## Requirements
 
 - Node.js >= 22
-- `@solncebro/exchange-engine` >= 0.28.0 (installed as a dependency; apps never import it directly)
+- `@solncebro/exchange-engine` >= 0.28.1 (installed as a dependency; apps never import it directly)
 - `@solncebro/telegram-engine` >= 0.6.0
 
 ## License

@@ -101,6 +101,7 @@ export type {
 export { TelegramNotifier } from './services/telegramNotifier';
 export { TradifiSymbolGate } from './services/tradifiSymbolGate';
 export type {
+  SymbolBlockedArgs,
   TradifiSymbolGateArgs,
   TradifiSymbolGateConnector,
 } from './services/tradifiSymbolGate.types';

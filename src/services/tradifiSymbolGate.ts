@@ -1,4 +1,4 @@
-import type { TradifiSymbolGateArgs, TradifiSymbolGateConnector } from './tradifiSymbolGate.types';
+import type { SymbolBlockedArgs, TradifiSymbolGateArgs, TradifiSymbolGateConnector } from './tradifiSymbolGate.types';
 
 import { logger } from '../core/logger';
 
@@ -20,6 +20,7 @@ export class TradifiSymbolGate {
   private readonly connector: TradifiSymbolGateConnector;
   /** When true, the universe keeps TradFi symbols in (filter lifted); default false keeps them out. */
   private readonly shouldAllowTradifi: boolean;
+  private readonly onSymbolBlocked: (args: SymbolBlockedArgs) => void;
 
   private allowedSymbolSet = new Set<string>();
   private readonly blockedUntilMsBySymbol = new Map<string, number>();
@@ -28,6 +29,7 @@ export class TradifiSymbolGate {
   constructor(args: TradifiSymbolGateArgs) {
     this.connector = args.connector;
     this.shouldAllowTradifi = args.shouldAllowTradifi === true;
+    this.onSymbolBlocked = args.onSymbolBlocked ?? (() => undefined);
   }
 
   /** Load the universe and refuse to start with everything blocked — an empty read at startup
@@ -89,8 +91,11 @@ export class TradifiSymbolGate {
 
     if (this.isAllowed(symbol)) return true;
 
-    this.blockedUntilMsBySymbol.set(symbol, Date.now() + BLOCKED_CLASSIFICATION_TTL_MS);
+    const untilMs = Date.now() + BLOCKED_CLASSIFICATION_TTL_MS;
+
+    this.blockedUntilMsBySymbol.set(symbol, untilMs);
     logger.warn({ symbol }, `[TradifiSymbolGate] ${symbol}: outside the tradable universe (TradFi or unlisted) — blocked`);
+    this.onSymbolBlocked({ symbol, reason: 'outside the tradable universe (TradFi or unlisted)', untilMs });
 
     return false;
   }

@@ -233,7 +233,7 @@ class PremiumIndexCalculator {
 
 ```typescript
 class TradifiSymbolGate {
-  constructor(args: { connector: TradifiSymbolGateConnector; shouldAllowTradifi?: boolean })  // default false
+  constructor(args: { connector: TradifiSymbolGateConnector; shouldAllowTradifi?: boolean; onSymbolBlocked?: (args: SymbolBlockedArgs) => void })  // shouldAllowTradifi default false
   initialize(): Promise<void>              // грузит универс, throws если пусто
   loadUniverse(): Promise<string[]>        // читает кэш коннектора без REST-обновления
   reloadUniverse(): Promise<string[]>      // refreshFuturesTradeSymbols() + loadUniverse()
@@ -247,9 +247,10 @@ class TradifiSymbolGate {
 ```
 
 - **`shouldAllowTradifi`** (3.13.0, опционально, default `false`): при `false` (как раньше) вызывает `getFuturesSymbols({ excludeTradifi: true })` — TradFi отфильтрован. При `true` вызывает `getFuturesSymbols({ excludeTradifi: false })` — фильтр снят, TradFi-символы допускаются в `isAllowed`/`classify`/`filterSymbolList`. Приложение должно явно передать `true`, чтобы изменить поведение.
+- **`onSymbolBlocked`** (3.28.0, опционально): вызывается из `classify(symbol)` один раз на каждый свежий отрицательный вердикт — после перезагрузки универса символ всё ещё не разрешён. Аргумент `SymbolBlockedArgs` — `{ symbol, reason, untilMs }`: `reason` — `'outside the tradable universe (TradFi or unlisted)'`, `untilMs` — время (мс), до которого отказ помнится (`BLOCKED_CLASSIFICATION_TTL_MS` от момента вердикта). Повторный `classify` того же символа в пределах срока вердикт не повторяет и обратный вызов не вызывает; разрешённые символы и `isAllowed`/`isBlocked` его не вызывают. Не задан — ничего не происходит, запись `warn` в журнал пишется как и раньше. Исключение из обратного вызова в `classify` не перехватывается.
 - Потребители: `market-data-feeder` (универс фида) и `rubber` (собственный фильтр входящего фида — вторая линия защиты).
 
-Экспортируется из `@solncebro/trade-engine` (`src/index.ts`): `TradifiSymbolGate`, `TradifiSymbolGateArgs`, `TradifiSymbolGateConnector`.
+Экспортируется из `@solncebro/trade-engine` (`src/index.ts`): `TradifiSymbolGate`, `TradifiSymbolGateArgs`, `TradifiSymbolGateConnector`, `SymbolBlockedArgs`.
 
 ## ConfigManager (`src/core/config.ts`)
 
@@ -346,6 +347,17 @@ const logger: Logger  // lazy singleton через Proxy
 Транспорты: console (pino-pretty), file (pino-pretty без цвета), BetterStack (@logtail/pino). BetterStack-транспорт добавляется только если заданы оба значения: `betterStackToken` и `betterStackEndpoint`. Для endpoint поддерживаются и полный URL (`https://...`/`http://...`), и хост без схемы — в этом случае автоматически добавляется `https://`.
 
 Error serializer: `pino.stdSerializers.wrapErrorSerializer` расширяет стандартную сериализацию, сохраняя поля `code` и `exchange` из объекта ошибки.
+
+### Скрытие секретов в журнале (`src/core/logRedaction.ts`, 3.28.0)
+
+Каждый логгер, созданный `createLogger` (включая общий `logger`), прогоняет записи через скрытие секретов: нижние библиотеки пишут в журнал тела запросов и ключи потоков, и секрет не должен попасть ни в консоль, ни в файл, ни в BetterStack. Подключено в `createLogger`: `formatters.log` → `redactSecretFields` (объект первым аргументом) и `hooks.logMethod` → `redactSecretText` (каждый строковый аргумент вызова, включая текст сообщения). Отключить нельзя.
+
+- **Маска** — `<masked>`.
+- **Имена полей** (`SECRET_FIELD_NAME_LIST`, сравнение по точному имени без учёта регистра): `listenkey`, `signature`, `apikey`, `api_key`, `x-mbx-apikey`, `secret`, `secretkey`, `apisecret`, `api_secret`, `token`, `accesstoken`, `refreshtoken`, `authorization`, `password`, `passphrase`, `privatekey`. Подстрока имени не считается совпадением (`tokenCount` не скрывается).
+- **Объекты:** обход вложенных простых объектов (прототип `Object` или `null`) и массивов; значение поля из списка заменяется маской целиком. Глубина — до 6 уровней, глубже значение возвращается как есть. Цикл обрывается строкой `[Circular]` (объект за циклом может хранить нескрытый секрет). Объект без секретов возвращается той же ссылкой, иначе — копия с маской, исходный объект не меняется. Экземпляры классов (в том числе ошибки) не обходятся.
+- **Строки:** в тексте скрывается значение после `имя: значение` и `имя=значение` из того же списка имён (например `signature=…` в строке запроса; допускаются кавычки вокруг имени и значения). Значение — до пробела, кавычки, `&`, `,`, `;` или `}`.
+- **Ограничение:** в тексте `authorization: Bearer <токен>` скрывается только слово `Bearer`, сам токен остаётся; как поле объекта `authorization` скрывается целиком. Секрет в тексте без имени из списка не находится.
+- `redactSecretFields` и `redactSecretText` из корня пакета не экспортируются.
 
 ## PersistentTradeJournal (`src/services/tradeJournal/persistentTradeJournal.ts`, 3.10.0)
 

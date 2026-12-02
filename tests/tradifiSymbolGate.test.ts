@@ -99,6 +99,27 @@ describe('TradifiSymbolGate', () => {
     expect(connector.refreshFuturesTradeSymbols).toHaveBeenCalledTimes(1);
   });
 
+  it('classify calls onSymbolBlocked once per fresh negative verdict', async () => {
+    const connector = makeFakeConnector({ universeSequence: [['BTCUSDT']] });
+    const onSymbolBlocked = jest.fn();
+    const gate = new TradifiSymbolGate({ connector, onSymbolBlocked });
+
+    await gate.initialize();
+
+    const beforeMs = Date.now();
+
+    await gate.classify('SOXLUSDT');
+    await gate.classify('SOXLUSDT');
+
+    expect(onSymbolBlocked).toHaveBeenCalledTimes(1);
+
+    const blockedArgs = onSymbolBlocked.mock.calls[0][0];
+
+    expect(blockedArgs.symbol).toBe('SOXLUSDT');
+    expect(blockedArgs.reason).toContain('outside the tradable universe');
+    expect(blockedArgs.untilMs).toBeGreaterThan(beforeMs);
+  });
+
   it('concurrent classifications share one refresh round-trip', async () => {
     const connector = makeFakeConnector({ universeSequence: [['BTCUSDT'], ['BTCUSDT', 'AUSDT', 'BUSDT']] });
     const gate = new TradifiSymbolGate({ connector });

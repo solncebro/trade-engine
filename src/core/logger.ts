@@ -1,5 +1,7 @@
 import pino, { Logger, TransportTargetOptions } from 'pino';
 
+import { redactSecretFields, redactSecretText } from './logRedaction';
+
 export interface CreateLoggerArgs {
   level?: string;
   isConsoleEnabled?: boolean;
@@ -76,6 +78,19 @@ export function createLogger(args?: CreateLoggerArgs): Logger {
 
   return pino({
     level,
+    // Exchange libraries log request payloads and stream keys; secrets must never reach log files.
+    formatters: {
+      log: (object) => redactSecretFields(object),
+    },
+    hooks: {
+      logMethod(inputArgs, method) {
+        const redactedArgs = inputArgs.map((argument) =>
+          typeof argument === 'string' ? redactSecretText(argument) : argument,
+        ) as typeof inputArgs;
+
+        return method.apply(this, redactedArgs);
+      },
+    },
     serializers: {
       error: pino.stdSerializers.wrapErrorSerializer((error) => ({
         ...error,
