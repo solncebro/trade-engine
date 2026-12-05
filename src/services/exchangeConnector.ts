@@ -106,13 +106,15 @@ export interface FuturesOrderRules {
 }
 
 export interface SubscribeConnectorKlinesArgs extends SubscribeKlinesArgs {
-  marketType: MarketTypeEnum;
+  /** Omitted: the market of an instance created for one market, else futures. */
+  marketType?: MarketTypeEnum;
 }
 
 export interface ReadKlinesArgs extends FetchPageWithLimitArgs {
   symbol: string;
   interval: KlineInterval;
-  marketType: MarketTypeEnum;
+  /** Omitted: the market of an instance created for one market, else futures. */
+  marketType?: MarketTypeEnum;
 }
 
 // Per-market reload bookkeeping: one shared in-flight promise (concurrent callers join a
@@ -130,6 +132,15 @@ interface StreamWatchdogBundle {
 }
 
 const FALLBACK_WRITE_REQUESTS_PER_SECOND = 10;
+const ALL_MARKET_TYPE_LIST: readonly MarketTypeEnum[] = [MarketTypeEnum.Futures, MarketTypeEnum.Spot];
+
+function createEmptyStreamBundle(): StreamWatchdogBundle {
+  return { kline: null, orderbook: null, publicTrade: null, markPrice: null };
+}
+
+function describeMarketType(marketType: MarketTypeEnum): string {
+  return isSpot(marketType) ? 'spot' : 'futures';
+}
 
 // Min gap between full trade-symbol reloads of one market (triggered by a missing
 // symbol). Trade symbols load once at initialize(); a symbol listed afterwards is absent
@@ -216,6 +227,8 @@ function inferHedgePositionSide(side: OrderSideEnum, isReduceOnly: boolean): Pos
 export class ExchangeConnector {
   private exchange: ExchangeInstance;
   private exchangeName: ExchangeNameEnum;
+  // The one market this instance serves (config.marketType); undefined — the deprecated combined form.
+  private readonly instanceMarketType: MarketTypeEnum | undefined;
   private tickersByMarketTypeAndSymbol: Map<string, Ticker> = new Map();
   private isWatchingTickers: boolean = false;
   private isUpdatingTickers: boolean = false;
@@ -277,6 +290,12 @@ export class ExchangeConnector {
     }
   };
 
+  /**
+   * `config.marketType` declares the single market this instance serves: nothing of the other market is
+   * created, loaded, polled, refreshed or copied, and a direct call into it throws. Omitting
+   * `config.marketType` keeps the combined futures+spot instance; that form is deprecated and will be
+   * removed in the next major release.
+   */
   constructor(
     exchangeName: ExchangeNameEnum,
     config: ExchangeConfig,
@@ -289,8 +308,18 @@ export class ExchangeConnector {
     tickerPollingConfig?: TickerPollingConfig
   ) {
     this.exchangeName = exchangeName;
+    this.instanceMarketType = config.marketType;
     this.isTickerPollingEnabled = tickerPollingConfig?.isEnabled !== false;
-    this.tickerPollingMarketTypeList = tickerPollingConfig?.marketTypeList ?? [MarketTypeEnum.Futures, MarketTypeEnum.Spot];
+    this.tickerPollingMarketTypeList = tickerPollingConfig?.marketTypeList ?? this.activeMarketTypeList;
+
+    for (const pollingMarketType of this.tickerPollingMarketTypeList) {
+      if (!this.hasMarket(pollingMarketType)) {
+        throw new Error(
+          `[ExchangeConnector] tickerPollingConfig.marketTypeList names the ${describeMarketType(pollingMarketType)} market, but this instance is created for the ${describeMarketType(this.instanceMarketType ?? MarketTypeEnum.Futures)} market only (config.marketType)`
+        );
+      }
+    }
+
     this.isDemoMode = config.isDemoMode === true;
     this.isKeyless = (config.apiKey ?? '').trim() === '' || (config.secret ?? '').trim() === '';
     this.currentFuturesPositionMode = futuresPositionMode;
@@ -308,22 +337,28 @@ export class ExchangeConnector {
 
     this.exchangeLabel = exchangeLabel;
 
-    this.futuresStreamBundle = this.buildStreamBundle(
-      MarketTypeEnum.Futures,
-      this.exchange.futures,
-      `${exchangeLabel} Futures`,
-      klineWatchdogConfig,
-      streamWatchdogConfig,
-      onNotify
-    );
-    this.spotStreamBundle = this.buildStreamBundle(
-      MarketTypeEnum.Spot,
-      this.exchange.spot,
-      `${exchangeLabel} Spot`,
-      klineWatchdogConfig,
-      streamWatchdogConfig,
-      onNotify
-    );
+    // The other market's client does not exist in a single-market instance: its bundle stays empty
+    // and its getter is never touched here.
+    this.futuresStreamBundle = this.hasMarket(MarketTypeEnum.Futures)
+      ? this.buildStreamBundle(
+        MarketTypeEnum.Futures,
+        this.exchange.futures,
+        `${exchangeLabel} Futures`,
+        klineWatchdogConfig,
+        streamWatchdogConfig,
+        onNotify
+      )
+      : createEmptyStreamBundle();
+    this.spotStreamBundle = this.hasMarket(MarketTypeEnum.Spot)
+      ? this.buildStreamBundle(
+        MarketTypeEnum.Spot,
+        this.exchange.spot,
+        `${exchangeLabel} Spot`,
+        klineWatchdogConfig,
+        streamWatchdogConfig,
+        onNotify
+      )
+      : createEmptyStreamBundle();
 
     this.startStreamBundle(this.futuresStreamBundle);
     this.startStreamBundle(this.spotStreamBundle);
@@ -404,7 +439,51 @@ export class ExchangeConnector {
     return bundle.kline !== null || bundle.orderbook !== null || bundle.publicTrade !== null || bundle.markPrice !== null;
   }
 
+  /** The market this instance was created for (`config.marketType`); undefined — the combined form. */
+  public get marketType(): MarketTypeEnum | undefined {
+    return this.instanceMarketType;
+  }
+
+  private hasMarket(marketType: MarketTypeEnum): boolean {
+    return this.instanceMarketType === undefined || this.instanceMarketType === marketType;
+  }
+
+  private assertMarket(marketType: MarketTypeEnum, operation: string): void {
+    if (this.hasMarket(marketType)) {
+      return;
+    }
+
+    const ownMarketType = this.instanceMarketType ?? MarketTypeEnum.Futures;
+
+    throw new Error(
+      `${operation}: the ${describeMarketType(marketType)} market is not available — this ExchangeConnector instance is created for the ${describeMarketType(ownMarketType)} market only (config.marketType)`
+    );
+  }
+
+  private get activeMarketTypeList(): MarketTypeEnum[] {
+    return this.instanceMarketType === undefined ? [...ALL_MARKET_TYPE_LIST] : [this.instanceMarketType];
+  }
+
+  // Not passed: the instance's own market when it declared one, else the old default of the call.
+  // Passed: it must be a market this instance serves.
+  private resolveMarketType(requested: MarketTypeEnum | undefined, legacyDefault: MarketTypeEnum, operation: string): MarketTypeEnum {
+    if (requested === undefined) {
+      return this.instanceMarketType ?? legacyDefault;
+    }
+
+    this.assertMarket(requested, operation);
+
+    return requested;
+  }
+
+  // The raw client of the market the instance serves (futures for the combined form).
+  private getOwnMarketClient(): ExchangeClient {
+    return this.getClient(this.instanceMarketType ?? MarketTypeEnum.Futures);
+  }
+
   public get spot(): ExchangeClient {
+    this.assertMarket(MarketTypeEnum.Spot, 'spot');
+
     if (!this.hasAnyWatchdog(this.spotStreamBundle)) {
       return this.exchange.spot;
     }
@@ -430,6 +509,8 @@ export class ExchangeConnector {
   }
 
   public get futures(): ExchangeClient {
+    this.assertMarket(MarketTypeEnum.Futures, 'futures');
+
     if (!this.hasAnyWatchdog(this.futuresStreamBundle)) {
       return this.exchange.futures;
     }
@@ -617,20 +698,22 @@ export class ExchangeConnector {
     }
 
     try {
-      await withRetryOn429({
-        fn: () => this.exchange.futures.loadTradeSymbols(),
-        contextLabel: `loadTradeSymbols futures ${this.exchangeName}`,
-      });
-      await withRetryOn429({
-        fn: () => this.exchange.spot.loadTradeSymbols(),
-        contextLabel: `loadTradeSymbols spot ${this.exchangeName}`,
-      });
+      for (const marketType of this.activeMarketTypeList) {
+        await withRetryOn429({
+          fn: () => this.getClient(marketType).loadTradeSymbols(),
+          contextLabel: `loadTradeSymbols ${describeMarketType(marketType)} ${this.exchangeName}`,
+        });
+      }
+
       await this.resolveWriteQueueOnInitialize();
       this.installPriceTickSnapper();
       this.installAmountStepSnapper();
       this.startWatchingTickers();
       this.startDailyTradeSymbolsRefresh();
-      await this.loadFuturesLeverageTiers(INITIAL_LEVERAGE_TIER_LOAD_REASON);
+
+      if (this.hasMarket(MarketTypeEnum.Futures)) {
+        await this.loadFuturesLeverageTiers(INITIAL_LEVERAGE_TIER_LOAD_REASON);
+      }
     } catch (error) {
       logger.error(
         { error, exchange: this.exchangeName },
@@ -669,6 +752,14 @@ export class ExchangeConnector {
       throw new Error('[ExchangeConnector] the primary itself follows another connector — share from the root primary');
     }
 
+    // A single-market primary holds one market only: it cannot feed a follower that needs both, and it
+    // cannot feed a follower of the other market.
+    if (primary.instanceMarketType !== undefined && primary.instanceMarketType !== this.instanceMarketType) {
+      throw new Error(
+        `[ExchangeConnector] the primary is created for the ${describeMarketType(primary.instanceMarketType)} market only (config.marketType) and cannot share market data with a follower of ${this.instanceMarketType === undefined ? 'both markets' : `the ${describeMarketType(this.instanceMarketType)} market`}`
+      );
+    }
+
     if (this.hasInitializeStarted || this.marketDataFollowerList.length > 0 || this.marketDataPrimary !== null) {
       throw new Error('[ExchangeConnector] shareMarketDataFrom must be called once, before initialize(), on a connector nobody follows');
     }
@@ -684,15 +775,19 @@ export class ExchangeConnector {
   }
 
   private async initializeAsMarketDataFollower(primary: ExchangeConnector): Promise<void> {
-    if (primary.exchange.futures.tradeSymbols.size === 0) {
+    const checkedMarketType = this.instanceMarketType ?? MarketTypeEnum.Futures;
+
+    if (primary.getClient(checkedMarketType).tradeSymbols.size === 0) {
       throw new Error('[ExchangeConnector] the market-data primary has no trade symbols loaded — initialize the primary first');
     }
 
-    this.copyTradeSymbolsFromPrimary(MarketTypeEnum.Futures);
-    this.copyTradeSymbolsFromPrimary(MarketTypeEnum.Spot);
+    for (const marketType of this.activeMarketTypeList) {
+      this.copyTradeSymbolsFromPrimary(marketType);
+    }
+
     await this.resolveWriteQueueOnInitialize();
     logger.info(
-      { exchange: this.exchangeName, futuresSymbolCount: this.exchange.futures.tradeSymbols.size },
+      { exchange: this.exchangeName, [`${describeMarketType(checkedMarketType)}SymbolCount`]: this.getClient(checkedMarketType).tradeSymbols.size },
       `[ExchangeConnector] ${this.exchangeName} initialized with market data shared from the primary connector`
     );
   }
@@ -714,7 +809,10 @@ export class ExchangeConnector {
 
   private syncFollowerTradeSymbols(marketType: MarketTypeEnum): void {
     for (const follower of this.marketDataFollowerList) {
-      follower.copyTradeSymbolsFromPrimary(marketType);
+      // A single-market follower holds no copy of the other market.
+      if (follower.hasMarket(marketType)) {
+        follower.copyTradeSymbolsFromPrimary(marketType);
+      }
     }
   }
 
@@ -726,16 +824,14 @@ export class ExchangeConnector {
    * exact value: priceToPrecision would fall back to a blind 8 decimals and mangle sub-cent coins.
    */
   private installPriceTickSnapper(): void {
-    configurePriceTickSnapper((symbol, price, rounding) =>
-      this.exchange.futures.tradeSymbols.has(symbol)
-        ? this.exchange.futures.priceToPrecision(symbol, price, rounding)
-        : this.exchange.spot.tradeSymbols.has(symbol)
-          ? this.exchange.spot.priceToPrecision(symbol, price, rounding)
-          : price
-    );
+    configurePriceTickSnapper((symbol, price, rounding) => {
+      const client = this.findClientWithTradeSymbol(symbol);
+
+      return client === null ? price : client.priceToPrecision(symbol, price, rounding);
+    });
     // Same lookup order as the snapper above, so the reported tick is the one the snapper rounds to.
     configurePriceTickSizeReader((symbol) => {
-      const tradeSymbol = this.exchange.futures.tradeSymbols.get(symbol) ?? this.exchange.spot.tradeSymbols.get(symbol);
+      const tradeSymbol = this.findClientWithTradeSymbol(symbol)?.tradeSymbols.get(symbol);
 
       return tradeSymbol === undefined ? null : parseFloat(tradeSymbol.filter.tickSize);
     });
@@ -746,13 +842,25 @@ export class ExchangeConnector {
    * `formatAmount` / `snapAmountToStep` use, so a computed quantity prints as the exchange holds it.
    */
   private installAmountStepSnapper(): void {
-    configureAmountStepSnapper((symbol, amount, rounding) =>
-      this.exchange.futures.tradeSymbols.has(symbol)
-        ? this.exchange.futures.amountToPrecision(symbol, amount, rounding)
-        : this.exchange.spot.tradeSymbols.has(symbol)
-          ? this.exchange.spot.amountToPrecision(symbol, amount, rounding)
-          : amount
-    );
+    configureAmountStepSnapper((symbol, amount, rounding) => {
+      const client = this.findClientWithTradeSymbol(symbol);
+
+      return client === null ? amount : client.amountToPrecision(symbol, amount, rounding);
+    });
+  }
+
+  // Futures first, then spot — and only the markets this instance serves: a single-market instance
+  // has no fallback lookup in the other one.
+  private findClientWithTradeSymbol(symbol: string): ExchangeClient | null {
+    for (const marketType of this.activeMarketTypeList) {
+      const client = this.getClient(marketType);
+
+      if (client.tradeSymbols.has(symbol)) {
+        return client;
+      }
+    }
+
+    return null;
   }
 
   private async resolveWriteQueueOnInitialize(): Promise<void> {
@@ -794,7 +902,7 @@ export class ExchangeConnector {
     let rateLimit: OrderRateLimit;
 
     try {
-      rateLimit = await this.exchange.futures.getOrderRateLimit();
+      rateLimit = await this.getOwnMarketClient().getOrderRateLimit();
     } catch (error) {
       logger.warn(
         { error, exchange: this.exchangeName },
@@ -914,9 +1022,11 @@ export class ExchangeConnector {
    */
   public async refreshTicker(
     symbol: string,
-    marketType: MarketTypeEnum,
+    requestedMarketType?: MarketTypeEnum,
     options?: { shouldServeCacheOnFailure?: boolean }
   ): Promise<Ticker | null> {
+    const marketType = this.resolveMarketType(requestedMarketType, MarketTypeEnum.Futures, 'refreshTicker');
+
     if (this.marketDataPrimary !== null) {
       return this.marketDataPrimary.refreshTicker(symbol, marketType, options);
     }
@@ -1004,8 +1114,10 @@ export class ExchangeConnector {
    */
   public async waitForTickersReady(
     timeoutMs: number = TICKERS_READY_DEFAULT_TIMEOUT_MS,
-    marketType: MarketTypeEnum = MarketTypeEnum.Futures
+    requestedMarketType?: MarketTypeEnum
   ): Promise<boolean> {
+    const marketType = this.resolveMarketType(requestedMarketType, MarketTypeEnum.Futures, 'waitForTickersReady');
+
     if (this.marketDataPrimary !== null) {
       return this.marketDataPrimary.waitForTickersReady(timeoutMs, marketType);
     }
@@ -1049,8 +1161,9 @@ export class ExchangeConnector {
 
   public resolveSymbolWithPrefix(
     symbol: string,
-    marketType: MarketTypeEnum
+    requestedMarketType?: MarketTypeEnum
   ): string {
+    const marketType = this.resolveMarketType(requestedMarketType, MarketTypeEnum.Futures, 'resolveSymbolWithPrefix');
     const foundSymbol = this.findSymbolWithPrefix(symbol, marketType);
 
     if (foundSymbol !== null) {
@@ -1075,7 +1188,8 @@ export class ExchangeConnector {
    * ticker cache — but a miss is reported as null instead of the input handed back, so the caller can
    * tell "found as is" from "not listed at all".
    */
-  public findSymbolWithPrefix(symbol: string, marketType: MarketTypeEnum): string | null {
+  public findSymbolWithPrefix(symbol: string, requestedMarketType?: MarketTypeEnum): string | null {
+    const marketType = this.resolveMarketType(requestedMarketType, MarketTypeEnum.Futures, 'findSymbolWithPrefix');
     const tickerKey = this.getTickerKey(symbol, marketType);
 
     if (this.tickersByMarketTypeAndSymbol.has(tickerKey)) {
@@ -1160,11 +1274,15 @@ export class ExchangeConnector {
    * guess, for the message to the human.
    */
   public async resolveFuturesSymbol(raw: string): Promise<ResolvedSymbol> {
+    this.assertMarket(MarketTypeEnum.Futures, 'resolveFuturesSymbol');
+
     return this.resolveMarketSymbol(raw, MarketTypeEnum.Futures);
   }
 
   /** Spot twin of resolveFuturesSymbol. */
   public async resolveSpotSymbol(raw: string): Promise<ResolvedSymbol> {
+    this.assertMarket(MarketTypeEnum.Spot, 'resolveSpotSymbol');
+
     return this.resolveMarketSymbol(raw, MarketTypeEnum.Spot);
   }
 
@@ -1190,14 +1308,17 @@ export class ExchangeConnector {
 
   public getTicker(
     symbol: string,
-    marketType: MarketTypeEnum
+    requestedMarketType?: MarketTypeEnum
   ): Ticker | undefined {
+    const marketType = this.resolveMarketType(requestedMarketType, MarketTypeEnum.Futures, 'getTicker');
     const tickerKey = this.getTickerKey(symbol, marketType);
 
     return this.tickersByMarketTypeAndSymbol.get(tickerKey);
   }
 
   public startWatchingMarkPrices(): void {
+    this.assertMarket(MarketTypeEnum.Futures, 'startWatchingMarkPrices');
+
     if (this.isWatchingMarkPrices) {
       return;
     }
@@ -1218,6 +1339,8 @@ export class ExchangeConnector {
   }
 
   public stopWatchingMarkPrices(): void {
+    this.assertMarket(MarketTypeEnum.Futures, 'stopWatchingMarkPrices');
+
     if (!this.isWatchingMarkPrices) {
       return;
     }
@@ -1237,6 +1360,8 @@ export class ExchangeConnector {
   }
 
   public getMarkPrice(symbol: string): MarkPriceUpdate | undefined {
+    this.assertMarket(MarketTypeEnum.Futures, 'getMarkPrice');
+
     return this.markPriceByFuturesSymbol.get(symbol);
   }
 
@@ -1245,7 +1370,8 @@ export class ExchangeConnector {
    * OrderManager, PositionMonitor and the app's handlers to it, then connect() once. Never per market
    * data follower: orders and fills are per account.
    */
-  public getUserDataStreamRouter(marketType: MarketTypeEnum = MarketTypeEnum.Futures): UserDataStreamRouter {
+  public getUserDataStreamRouter(requestedMarketType?: MarketTypeEnum): UserDataStreamRouter {
+    const marketType = this.resolveMarketType(requestedMarketType, MarketTypeEnum.Futures, 'getUserDataStreamRouter');
     const existing = this.userDataStreamRouterByMarketType.get(marketType);
 
     if (existing !== undefined) {
@@ -1262,13 +1388,13 @@ export class ExchangeConnector {
     return router;
   }
 
-  public isUserDataStreamConnected(marketType: MarketTypeEnum = MarketTypeEnum.Futures): boolean {
-    return this.getClient(marketType).isUserDataStreamConnected();
+  public isUserDataStreamConnected(requestedMarketType?: MarketTypeEnum): boolean {
+    return this.getClient(requestedMarketType).isUserDataStreamConnected();
   }
 
   /** The exchange's weight usage and ban by the last answer — no network call; null fields — unknown. */
-  public getRateLimitState(marketType: MarketTypeEnum = MarketTypeEnum.Futures): ExchangeRateLimitState {
-    return this.getClient(marketType).getRateLimitState();
+  public getRateLimitState(requestedMarketType?: MarketTypeEnum): ExchangeRateLimitState {
+    return this.getClient(requestedMarketType).getRateLimitState();
   }
 
   // ---- Order book: the single door to depth for consumers (never the raw client) ----
@@ -1297,41 +1423,50 @@ export class ExchangeConnector {
    * Starts keeping a live order book for `symbol` (reference-counted; see OrderBookTracker).
    * Throws when the market has no order book stream (e.g. Binance spot).
    */
-  public subscribeOrderBook(symbol: string, marketType: MarketTypeEnum): void {
+  public subscribeOrderBook(symbol: string, requestedMarketType?: MarketTypeEnum): void {
+    const marketType = this.resolveMarketType(requestedMarketType, MarketTypeEnum.Futures, 'subscribeOrderBook');
+
     this.getOrCreateOrderBookTracker(marketType).subscribe(symbol);
   }
 
-  public unsubscribeOrderBook(symbol: string, marketType: MarketTypeEnum): void {
+  public unsubscribeOrderBook(symbol: string, requestedMarketType?: MarketTypeEnum): void {
+    const marketType = this.resolveMarketType(requestedMarketType, MarketTypeEnum.Futures, 'unsubscribeOrderBook');
+
     this.orderBookTrackerByMarketType.get(marketType)?.unsubscribe(symbol);
   }
 
   // Goes through the watchdog-proxied client (getStreamClient) so the kline watchdog sees the subscription.
   public subscribeKlines(args: SubscribeConnectorKlinesArgs): void {
-    this.getStreamClient(args.marketType).subscribeKlines({ symbol: args.symbol, interval: args.interval, handler: args.handler });
+    this.getStreamClient(args.marketType, 'subscribeKlines').subscribeKlines({ symbol: args.symbol, interval: args.interval, handler: args.handler });
   }
 
   public unsubscribeKlines(args: SubscribeConnectorKlinesArgs): void {
-    this.getStreamClient(args.marketType).unsubscribeKlines({ symbol: args.symbol, interval: args.interval, handler: args.handler });
+    this.getStreamClient(args.marketType, 'unsubscribeKlines').unsubscribeKlines({ symbol: args.symbol, interval: args.interval, handler: args.handler });
   }
 
   /** The live merged book, or null while no snapshot is held (not subscribed / not arrived yet / sequence broke). */
-  public getOrderBook(symbol: string, marketType: MarketTypeEnum): LiveOrderBook | null {
+  public getOrderBook(symbol: string, requestedMarketType?: MarketTypeEnum): LiveOrderBook | null {
+    const marketType = this.resolveMarketType(requestedMarketType, MarketTypeEnum.Futures, 'getOrderBook');
+
     return this.orderBookTrackerByMarketType.get(marketType)?.getBook(symbol) ?? null;
   }
 
   /** One REST read of the book — the fallback when the live book is not available in time. */
-  public async fetchOrderBook(symbol: string, marketType: MarketTypeEnum, limit?: number): Promise<OrderBook> {
+  public async fetchOrderBook(symbol: string, requestedMarketType?: MarketTypeEnum, limit?: number): Promise<OrderBook> {
+    const client = this.getClient(requestedMarketType, 'fetchOrderBook');
+
     return withRetryOn429({
-      fn: () => this.getClient(marketType).fetchOrderBook(symbol, limit),
+      fn: () => client.fetchOrderBook(symbol, limit),
       contextLabel: `fetchOrderBook ${symbol}`,
     });
   }
 
   public async readKlines(args: ReadKlinesArgs): Promise<Kline[]> {
     const { symbol, interval, marketType, ...options } = args;
+    const client = this.getClient(marketType, 'readKlines');
 
     return withRetryOn429({
-      fn: () => this.getClient(marketType).fetchKlines(symbol, interval, options),
+      fn: () => client.fetchKlines(symbol, interval, options),
       contextLabel: `readKlines ${symbol} ${interval}`,
     });
   }
@@ -1342,12 +1477,11 @@ export class ExchangeConnector {
       orderParams,
     };
 
-    const client = isSpot(orderParams.marketType)
-      ? this.exchange.spot
-      : this.exchange.futures;
+    const marketType = this.resolveMarketType(orderParams.marketType, MarketTypeEnum.Futures, 'createOrder');
+    const client = this.getClient(marketType);
 
     try {
-      const wsArgs = this.buildCreateOrderArgs(orderParams, client);
+      const wsArgs = this.buildCreateOrderArgs(orderParams, client, marketType);
 
       logger.info(
         {
@@ -1419,9 +1553,11 @@ export class ExchangeConnector {
     }
 
     const firstParams = orderParamsList[0];
-    const client = isSpot(firstParams.marketType) ? this.exchange.spot : this.exchange.futures;
+    const client = this.getClient(this.resolveMarketType(firstParams.marketType, MarketTypeEnum.Futures, 'createBatchOrders'));
 
-    const wsArgsList = orderParamsList.map(params => this.buildCreateOrderArgs(params, client));
+    const wsArgsList = orderParamsList.map(params =>
+      this.buildCreateOrderArgs(params, client, this.resolveMarketType(params.marketType, MarketTypeEnum.Futures, 'createBatchOrders'))
+    );
     const baseResultList: OrderResult[] = orderParamsList.map((orderParams, index) => ({
       exchangeName: this.exchangeName,
       orderParams,
@@ -1497,7 +1633,8 @@ export class ExchangeConnector {
 
   private buildCreateOrderArgs(
     orderParams: OrderParams,
-    client: ExchangeClient
+    client: ExchangeClient,
+    marketType: MarketTypeEnum
   ): CreateOrderWebSocketArgs {
     const args: CreateOrderWebSocketArgs = {
       symbol: orderParams.symbol,
@@ -1516,7 +1653,7 @@ export class ExchangeConnector {
     }
 
     const reduceOnly = readReduceOnly(orderParams);
-    const isFuturesOrder = !isSpot(orderParams.marketType);
+    const isFuturesOrder = !isSpot(marketType);
 
     if (isFuturesOrder) {
       if (orderParams.positionSide !== undefined) {
@@ -1607,6 +1744,8 @@ export class ExchangeConnector {
   // exchange-specific markers (Binance contractType TRADIFI_PERPETUAL, Bybit symbolType
   // stock/commodity) are normalized into that flag by exchange-engine.
   public async getFuturesSymbols(options?: { excludeTradifi?: boolean }): Promise<string[]> {
+    this.assertMarket(MarketTypeEnum.Futures, 'getFuturesSymbols');
+
     try {
       const tradeSymbolBySymbol = this.exchange.futures.tradeSymbols;
       const excludeTradifi = options?.excludeTradifi === true;
@@ -1654,6 +1793,8 @@ export class ExchangeConnector {
    * priceToPrecision/getMinOrderQty resolve against — so the check matches actual use.
    */
   public async ensureFuturesTradeSymbolLoaded(symbol: string): Promise<boolean> {
+    this.assertMarket(MarketTypeEnum.Futures, 'ensureFuturesTradeSymbolLoaded');
+
     if (this.exchange.futures.tradeSymbols.has(symbol)) {
       return true;
     }
@@ -1670,6 +1811,8 @@ export class ExchangeConnector {
    * `ensureFuturesTradeSymbolLoaded`, same as every other symbol-spec reader here.
    */
   public getFuturesOrderRules(symbol: string): FuturesOrderRules | null {
+    this.assertMarket(MarketTypeEnum.Futures, 'getFuturesOrderRules');
+
     const tradeSymbol = this.exchange.futures.tradeSymbols.get(symbol);
 
     if (tradeSymbol === undefined) {
@@ -1690,25 +1833,35 @@ export class ExchangeConnector {
   }
 
   public amountToFuturesPrecision(symbol: string, amount: number, rounding?: StepRounding): number {
+    this.assertMarket(MarketTypeEnum.Futures, 'amountToFuturesPrecision');
+
     return this.exchange.futures.amountToPrecision(symbol, amount, rounding);
   }
 
   // The sizing utilities take the exchange client; these delegates hand them this connector's own
   // futures client so an app sizes orders without holding the raw client.
   public sizeFuturesOrder(args: SizeFuturesOrderArgs): SizeOrderResult {
+    this.assertMarket(MarketTypeEnum.Futures, 'sizeFuturesOrder');
+
     return sizeOrder({ ...args, exchangeClient: this.exchange.futures });
   }
 
   public splitFuturesOrderQty(args: SplitFuturesOrderQtyArgs): number[] {
+    this.assertMarket(MarketTypeEnum.Futures, 'splitFuturesOrderQty');
+
     return splitOrderQty({ ...args, exchangeClient: this.exchange.futures });
   }
 
   public assertFuturesSymbolLoaded(args: AssertFuturesSymbolLoadedArgs): string | undefined {
+    this.assertMarket(MarketTypeEnum.Futures, 'assertFuturesSymbolLoaded');
+
     return assertSymbolLoaded({ ...args, exchangeClient: this.exchange.futures });
   }
 
   /** Spot twin of ensureFuturesTradeSymbolLoaded: same single-flight reload and cooldown. */
   public async ensureSpotTradeSymbolLoaded(symbol: string): Promise<boolean> {
+    this.assertMarket(MarketTypeEnum.Spot, 'ensureSpotTradeSymbolLoaded');
+
     if (this.exchange.spot.tradeSymbols.has(symbol)) {
       return true;
     }
@@ -1732,6 +1885,8 @@ export class ExchangeConnector {
    * empty).
    */
   public async refreshFuturesTradeSymbols(): Promise<void> {
+    this.assertMarket(MarketTypeEnum.Futures, 'refreshFuturesTradeSymbols');
+
     await this.reloadFuturesTradeSymbols(`periodic futures trade-symbol refresh`);
   }
 
@@ -1762,6 +1917,8 @@ export class ExchangeConnector {
   }
 
   private async reloadTradeSymbolsForMarket(marketType: MarketTypeEnum, reasonLabel: string): Promise<void> {
+    this.assertMarket(marketType, `reloadTradeSymbols(${describeMarketType(marketType)})`);
+
     if (this.marketDataPrimary !== null) {
       await this.marketDataPrimary.reloadTradeSymbolsForMarket(marketType, reasonLabel);
       this.copyTradeSymbolsFromPrimary(marketType);
@@ -1839,9 +1996,13 @@ export class ExchangeConnector {
     this.isRefreshingAllTradeSymbols = true;
 
     try {
-      await this.refreshMarketTradeSymbolsSafely(MarketTypeEnum.Futures, reasonLabel);
-      await this.refreshMarketTradeSymbolsSafely(MarketTypeEnum.Spot, reasonLabel);
-      await this.loadFuturesLeverageTiers(reasonLabel);
+      for (const marketType of this.activeMarketTypeList) {
+        await this.refreshMarketTradeSymbolsSafely(marketType, reasonLabel);
+      }
+
+      if (this.hasMarket(MarketTypeEnum.Futures)) {
+        await this.loadFuturesLeverageTiers(reasonLabel);
+      }
     } finally {
       this.isRefreshingAllTradeSymbols = false;
     }
@@ -1853,6 +2014,8 @@ export class ExchangeConnector {
    * behaviour it had before tiers existed — which beats a start that never happens).
    */
   public async loadFuturesLeverageTiers(reasonLabel: string): Promise<void> {
+    this.assertMarket(MarketTypeEnum.Futures, 'loadFuturesLeverageTiers');
+
     if (this.marketDataPrimary !== null) {
       await this.marketDataPrimary.loadFuturesLeverageTiers(reasonLabel);
 
@@ -1912,6 +2075,8 @@ export class ExchangeConnector {
    * again for LEVERAGE_TIER_SYMBOL_RELOAD_COOLDOWN_MS.
    */
   public async ensureFuturesLeverageTierListLoaded(symbol: string, isForced: boolean = false): Promise<boolean> {
+    this.assertMarket(MarketTypeEnum.Futures, 'ensureFuturesLeverageTierListLoaded');
+
     if (this.marketDataPrimary !== null) {
       return this.marketDataPrimary.ensureFuturesLeverageTierListLoaded(symbol, isForced);
     }
@@ -1990,6 +2155,8 @@ export class ExchangeConnector {
 
   /** Cached futures leverage tiers of a symbol (ascending cap); null when the symbol has none cached. */
   public getFuturesLeverageTierList(symbol: string): LeverageTier[] | null {
+    this.assertMarket(MarketTypeEnum.Futures, 'getFuturesLeverageTierList');
+
     if (this.marketDataPrimary !== null) {
       return this.marketDataPrimary.getFuturesLeverageTierList(symbol);
     }
@@ -2100,6 +2267,8 @@ export class ExchangeConnector {
   }
 
   public async getSpotSymbols(): Promise<string[]> {
+    this.assertMarket(MarketTypeEnum.Spot, 'getSpotSymbols');
+
     try {
       const tradeSymbolBySymbol = this.exchange.spot.tradeSymbols;
 
@@ -2129,14 +2298,18 @@ export class ExchangeConnector {
     }
   }
 
-  public getClient(marketType: MarketTypeEnum): ExchangeClient {
+  public getClient(requestedMarketType?: MarketTypeEnum, operation: string = 'getClient'): ExchangeClient {
+    const marketType = this.resolveMarketType(requestedMarketType, MarketTypeEnum.Futures, operation);
+
     return isSpot(marketType) ? this.exchange.spot : this.exchange.futures;
   }
 
   // Watchdog-proxied client for a market type (vs getClient → raw client). Stream
   // consumers that want subscription-health recovery (orderbook/publicTrade) must
   // subscribe through this so the watchdog wraps their handlers.
-  public getStreamClient(marketType: MarketTypeEnum): ExchangeClient {
+  public getStreamClient(requestedMarketType?: MarketTypeEnum, operation: string = 'getStreamClient'): ExchangeClient {
+    const marketType = this.resolveMarketType(requestedMarketType, MarketTypeEnum.Futures, operation);
+
     return isSpot(marketType) ? this.spot : this.futures;
   }
 
@@ -2145,7 +2318,7 @@ export class ExchangeConnector {
   }
 
   public getAccountId(): string {
-    const apiKey = this.exchange.futures.apiKey;
+    const apiKey = this.getOwnMarketClient().apiKey;
 
     if (!apiKey) {
       logger.warn('No API key available to generate account ID');
@@ -2171,7 +2344,11 @@ export class ExchangeConnector {
     }
 
     this.isWatchingTickers = false;
-    this.stopWatchingMarkPrices();
+
+    if (this.hasMarket(MarketTypeEnum.Futures)) {
+      this.stopWatchingMarkPrices();
+    }
+
     this.stopDailyTradeSymbolsRefresh();
 
     for (const tracker of this.orderBookTrackerByMarketType.values()) {

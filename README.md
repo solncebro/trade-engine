@@ -35,6 +35,8 @@ const connector = new ExchangeConnector(
 await connector.initialize();
 ```
 
+Коннектор можно создать под один рынок: `marketType: MarketTypeEnum.Futures` (или `Spot`) в конфиге. Такой экземпляр загружает, обновляет и опрашивает только свой рынок, у методов с параметром рынка значение по умолчанию — его рынок, обращение к чужому бросает ошибку; геттер `connector.marketType`. Экземпляр без `marketType` (оба рынка вместе) устарел и будет убран в следующем крупном выпуске.
+
 После успешного `initialize()` коннектор сам обновляет списки инструментов обоих рынков **раз в сутки — в ближайшие 00:05 по всемирному времени, со случайным сдвигом 0–120 секунд** (чтобы несколько процессов на одном адресе не пришли к бирже одновременно). Без этого процесс, живущий неделями, не узнал бы ни об одной монете, вышедшей на биржу после его запуска. Расписание задаётся 8-м аргументом конструктора — `{ tradeSymbolsRefreshIntervalMs }` (умолчание сутки, `0` выключает); тот же круг по требованию — `connector.refreshAllTradeSymbols()`. Таймер не держит процесс живым и снимается в `disconnect()`.
 
 Для futures-ордеров можно управлять авто-`positionSide` через 4-й аргумент конструктора `futuresPositionMode`: по умолчанию `PositionModeEnum.OneWay` (авто-`positionSide` не подставляется), в `PositionModeEnum.Hedge` — smart-inference как safety-net (открытие: `Buy → Long`, `Sell → Short`; закрытие при `reduceOnly=true`: `Sell → Long`, `Buy → Short`). **Идиоматический путь** — `connector.positionManager.*` с явным `direction`, который выводит все биржевые поля внутри библиотеки.
@@ -443,7 +445,7 @@ Every removal or rename ships with a "what to do" row in `CHANGELOG.md` → `###
 ## Requirements
 
 - Node.js >= 22
-- `@solncebro/exchange-engine` >= 0.28.1 (installed as a dependency; apps never import it directly)
+- `@solncebro/exchange-engine` >= 0.29.0 (installed as a dependency; apps never import it directly)
 - `@solncebro/telegram-engine` >= 0.6.0
 
 ## License

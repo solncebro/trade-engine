@@ -15,9 +15,23 @@
 
 ## Зависимость
 
-Использует `@solncebro/exchange-engine` `>=0.28.1 <1.0.0` (с 3.24.0: субсчета, обрыв и возврат личного потока, ступени плеча; из реестра npm; открытый диапазон вместо точной версии — с 3.21.0, чтобы в дереве потребителя не заводилось второй копии слоя связи). Все низкоуровневые операции делегируются этой библиотеке. **Прямые импорты из `@solncebro/exchange-engine` сторонними потребителями запрещены** — единая точка входа `@solncebro/trade-engine`.
+Использует `@solncebro/exchange-engine` `>=0.29.0 <1.0.0` (с 3.24.0: субсчета, обрыв и возврат личного потока, ступени плеча; из реестра npm; открытый диапазон вместо точной версии — с 3.21.0, чтобы в дереве потребителя не заводилось второй копии слоя связи). Все низкоуровневые операции делегируются этой библиотеке. **Прямые импорты из `@solncebro/exchange-engine` сторонними потребителями запрещены** — единая точка входа `@solncebro/trade-engine`.
 
 Начиная с exchange-engine 0.22.1 он объявляет `@solncebro/websocket-engine` `>=0.6.0 <1.0.0` одолженной (peer) зависимостью и собственной копии канала не заводит — trade-engine поэтому тоже объявляет `@solncebro/websocket-engine` прямой зависимостью (не импортирует его сам), чтобы в процессе потребителя канал всегда был ровно один.
+
+## Один рынок на экземпляр (3.29.0)
+
+`config.marketType` (`MarketTypeEnum.Futures` или `Spot`) объявляет единственный рынок экземпляра. Экземпляр
+создаёт сторожей потоков, загружает и раз в сутки обновляет инструменты, опрашивает тикеры и копирует общие
+рыночные данные (`shareMarketDataFrom`) только по своему рынку; ступени плеча грузятся, только когда рынок —
+фьючерсы. Параметр рынка у `getClient`, `getStreamClient`, `getTicker`, `refreshTicker`, `waitForTickersReady`,
+`resolveSymbolWithPrefix`, `findSymbolWithPrefix`, `getUserDataStreamRouter`, `isUserDataStreamConnected`,
+`getRateLimitState`, `subscribeOrderBook`, `unsubscribeOrderBook`, `getOrderBook`, `fetchOrderBook`, `createOrder`,
+`createBatchOrders`, а также `marketType` в `SubscribeConnectorKlinesArgs` и `ReadKlinesArgs` необязателен: без
+него берётся рынок экземпляра, у совмещённого вида — фьючерсы. Обращение к чужому рынку (метод с жёстким рынком,
+явно заданный чужой рынок, чужой рынок в `tickerPollingConfig.marketTypeList`, `shareMarketDataFrom` от главного
+другого рынка) бросает ошибку с названием операции. Геттер `connector.marketType` — объявленный рынок или
+`undefined`. Экземпляр без `config.marketType` (оба рынка вместе) устарел и будет убран в следующем крупном выпуске.
 
 ## Инициализация
 
